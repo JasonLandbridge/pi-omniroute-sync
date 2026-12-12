@@ -1,14 +1,15 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { checkHealth, globMatches, isGlobalRoutingModel, isSyncStale, modelCost, normalizePersistedModels, probeHealth, probeManagementScope, providerCompat, PROVIDER_COMPAT, registerOmniProvider, reloadOmniProvider, setHost, setInferenceApi, shouldIncludeModel, transformProviderPayload, usableProviderAliases } from "../src/provider.ts";
-import { saveConfig } from "../src/config.ts";
+import { loadConfig, loadSettings, modelsJsonPath, saveConfig, settingsPath } from "../src/config.ts";
 
 const fetchStub = vi.spyOn(globalThis, "fetch");
 
 afterEach(() => {
 	fetchStub.mockReset();
+	vi.unstubAllEnvs();
 	setHost("pi");
 });
 
@@ -200,7 +201,10 @@ it("keeps the persisted provider keyless when no API key is configured", async (
 	expect(registerProvider).toHaveBeenCalledWith("omni", expect.objectContaining({ apiKey: "omniroute-public" }));
 });
 
-it("never persists an environment-only API key", async () => {
+it.each(["", "saved-key"])("keeps the environment override out of both files with saved key %j", async (apiKey) => {
+	vi.stubEnv("OMNIROUTE_API_KEY", "environment-secret");
+	vi.stubEnv("OMNIROUTE_PROVIDER_NAME", "omni");
+	vi.stubEnv("OMNIROUTE_URL", "http://localhost:20128");
 	fetchStub.mockImplementation(async (input) => {
 		const url = String(input);
 		const body = url.endsWith("/v1/models")
@@ -210,19 +214,41 @@ it("never persists an environment-only API key", async () => {
 	});
 
 	const agentHome = mkdtempSync(join(tmpdir(), "pi-omni-provider-"));
-	saveConfig(agentHome, { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" });
+	saveConfig(agentHome, { serverUrl: "http://localhost:20128", apiKey, providerName: "omni" });
+	writeFileSync(modelsJsonPath(agentHome), JSON.stringify({ providers: { omni: { apiKey: "old-key", auth: "apiKey" } } }));
 	const registerProvider = vi.fn();
 	await registerOmniProvider(
 		{ registerProvider } as never,
 		agentHome,
-		{ serverUrl: "http://localhost:20128", apiKey: "environment-secret", providerName: "omni" },
-		{ onlyShowUsableModels: false, showGlobalRoutingModels: false, includeModels: [], excludeModels: [], syncOnStartup: true, modelCacheTtlMinutes: 60, autoSyncIntervalSeconds: 300, showGatewayTokensPerSecond: true, lastSuccessfulSyncAt: 0, onUnreachable: "none", fallbackModel: "", serverUrl: "http://localhost:20128", providerName: "omni", apiKey: "environment-secret" },
+		loadConfig(agentHome),
+		{ ...loadSettings(agentHome), onlyShowUsableModels: false, showGlobalRoutingModels: false },
 	);
 
-	const persisted = JSON.parse(readFileSync(join(agentHome, "models.json"), "utf8"));
-	expect(persisted.providers.omni.auth).toBe("none");
-	expect(persisted.providers.omni.apiKey).toBeUndefined();
+	const models = readFileSync(modelsJsonPath(agentHome), "utf8");
+	const settings = readFileSync(settingsPath(agentHome), "utf8");
+	expect(models).not.toContain("environment-secret");
+	expect(settings).not.toContain("environment-secret");
+	expect(JSON.parse(settings).apiKey).toBe(apiKey);
+	const provider = JSON.parse(models).providers.omni;
+	expect(provider.auth).toBe(apiKey ? "apiKey" : "none");
+	expect(provider.apiKey).toBe(apiKey || undefined);
+	expect(fetchStub).toHaveBeenCalledWith("http://localhost:20128/v1/models", expect.objectContaining({
+		headers: expect.objectContaining({ Authorization: "Bearer environment-secret" }),
+	}));
 	expect(registerProvider).toHaveBeenCalledWith("omni", expect.objectContaining({ apiKey: "environment-secret" }));
+});
+
+it("does not write a catalog when discovery rejects the environment key", async () => {
+	vi.stubEnv("OMNIROUTE_API_KEY", "invalid-key");
+	fetchStub.mockImplementation(async () => new Response(null, { status: 401 }));
+	const agentHome = mkdtempSync(join(tmpdir(), "pi-omni-provider-"));
+	saveConfig(agentHome, { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" });
+	const registerProvider = vi.fn();
+	await expect(registerOmniProvider({ registerProvider } as never, agentHome, loadConfig(agentHome), loadSettings(agentHome)))
+		.rejects.toMatchObject({ status: 401 });
+	expect(registerProvider).not.toHaveBeenCalled();
+	expect(existsSync(modelsJsonPath(agentHome))).toBe(false);
+	expect(loadSettings(agentHome).apiKey).toBe("");
 });
 
 it("filters disabled and unusable provider models when enabled-only is active", () => {

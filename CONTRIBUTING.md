@@ -64,6 +64,7 @@ The test suite covers:
 - Pricing field mapping and invalid numeric values.
 - Startup synchronization staleness and TTL boundaries.
 - Autosync lifecycle, interval validation, setup activation, shutdown cleanup, and environment-secret preservation.
+- Sync with `OMNIROUTE_API_KEY` set: verify runtime authentication, check both files with and without a saved key, and confirm a 401 leaves the catalog untouched.
 - Gateway telemetry header and final-stream parsing, provider scoping, missing-value handling, stale-value protection, and display-setting toggling.
 - Background timer UI guards (health timer and auto-sync notifications) against stale extension generations after host reloads.
 - Cost analytics (`/omni costs`): analytics parsing, report formatting, failure handling, and management-denied keys; setup-time management-scope detection.

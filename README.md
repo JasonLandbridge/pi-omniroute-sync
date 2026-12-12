@@ -366,7 +366,11 @@ OMNIROUTE_API_KEY=secret \
 pi
 ```
 
-Environment values take precedence when the extension loads runtime configuration. They are not written back to the private settings file or `models.json`. Health and on-unreachable probes use the configured settings `serverUrl` after `/omni setup`, not only `OMNIROUTE_URL`.
+Environment variables take precedence at runtime. Sync copies only the API key saved in `settings.json` to `models.json`. If you use only `OMNIROUTE_API_KEY`, sync leaves the provider entry without an `apiKey` and sets `auth` to `"none"`.
+
+If an older version copied your environment key to `models.json`, run `/omni sync` after updating. A successful sync replaces the current provider entry. Rotate the key if anyone else could have read the file or its backups.
+
+Health and on-unreachable probes use the configured `serverUrl` after `/omni setup`, even when you set `OMNIROUTE_URL`.
 
 ## Unreachable hop and host fallback
 

@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { loadConfig, modelsJsonPath, saveSettings, type OmniConfig, type OmniSettings } from "./config.ts";
+import { loadSettings, modelsJsonPath, saveSettings, type OmniConfig, type OmniSettings } from "./config.ts";
 import type { OmniPI, OmniRequestModel, OmniThinking, ProviderApi, ProviderCompat, ProviderEntry, ProviderModelConfig, ProviderThinkingLevel, ProviderThinkingLevelMap } from "./contracts.ts";
 
 const DEFAULT_PROVIDER_API: ProviderApi = "openai-responses";
@@ -529,7 +529,7 @@ function readModelsJson(agentHome: string): ModelsJson {
 	}
 }
 
-function persistModels(agentHome: string, config: OmniConfig, models: ProviderModelConfig[]): void {
+function persistModels(agentHome: string, config: OmniConfig, models: ProviderModelConfig[], fileKey: string): void {
 	const path = modelsJsonPath(agentHome);
 	const file = readModelsJson(agentHome);
 	file.providers ??= {};
@@ -545,12 +545,6 @@ function persistModels(agentHome: string, config: OmniConfig, models: ProviderMo
 		compat: providerCompat(),
 		models: persistedModels,
 	};
-	// Persist the settings-file key so hosts that load the provider from
-	// models.json (OMP's models.yml migration, Pi's model registry) can
-	// authenticate when the gateway requires API keys. Environment-only
-	// keys stay out of the file: loadConfig reads the settings file, never
-	// the OMNIROUTE_API_KEY override.
-	const fileKey = loadConfig(agentHome).apiKey;
 	if (fileKey) {
 		entry.apiKey = fileKey;
 		entry.auth = "apiKey";
@@ -571,8 +565,10 @@ export async function registerOmniProvider(
 ): Promise<ProviderModelConfig[]> {
 	const models = await discoverModels(config, settings, signal);
 	pi.registerProvider(config.providerName, buildProviderEntry(config, models));
-	persistModels(agentHome, config, models);
-	saveSettings(agentHome, { ...settings, lastSuccessfulSyncAt: Date.now() });
+	// Only the saved key may reach disk, even when OMNIROUTE_API_KEY overrides it at runtime.
+	const fileKey = loadSettings(agentHome).apiKey;
+	persistModels(agentHome, config, models, fileKey);
+	saveSettings(agentHome, { ...settings, apiKey: fileKey, lastSuccessfulSyncAt: Date.now() });
 	return models;
 }
 
