@@ -21,7 +21,7 @@ Keep using the normal `/model <model-id>` workflow—this extension does not cre
 - Real cost metadata from OmniRoute's pricing API, with zero-cost fallback when pricing is unavailable.
 - Background catalog autosync while a session is running, configurable from `/omni config` or `/omni autosync`.
 - On-demand `/omni usage` for remaining credits and quota windows per configured account (Codex 5h/weekly, OpenRouter/DeepSeek balances, banked resets) and `/omni costs` for cost/token analytics.
-- Secure extension-owned settings; the configured API key is persisted to `models.json` so hosts can authenticate on gateways that require keys (environment-only keys are never copied).
+- Secure extension-owned settings; the configured API key is persisted to the host catalog (YAML for OMP, JSON for Pi) so hosts can authenticate on gateways that require keys. Environment-only keys are never copied.
 - Health status, model browsing, and direct model testing commands. Health checks use OmniRoute's lightweight `/api/health/ping` endpoint instead of downloading the full model catalog.
 
 ## Requirements
@@ -104,7 +104,7 @@ At startup, a failed health probe is provisional: the extension waits 10 seconds
 |---|---|
 | `/omni` | Shows the server URL, provider name, reachability, and whether a settings file exists. |
 | `/omni setup` | Prompts for the server URL and API key, verifies `/v1/models`, saves the settings, and synchronizes models. |
-| `/omni sync` | Performs a strict model discovery, registers the provider, updates `models.json`, and records a successful-sync timestamp. |
+| `/omni sync` | Discovers models, updates the host catalog (`models.yml` for OMP, `models.json` for Pi), registers the provider, and records a successful-sync timestamp. |
 | `/omni models` | Discovers and lists available models grouped by provider prefix. |
 | `/omni models <search>` | Lists models whose ID or display name contains the search text. |
 | `/omni usage` | Shows remaining credits and quota windows (Codex 5h/weekly, OpenRouter credits, provider balances) per configured account, from the gateway's cached Provider Limits data. Requires a management-scoped key. |
@@ -205,7 +205,7 @@ Default settings:
 | Setting | Type | Default | Behavior |
 |---|---|---:|---|
 | `serverUrl` | string | `http://localhost:20128` | OmniRoute base URL. Trailing slashes and a trailing `/v1` are removed. |
-| `providerName` | string | `omni` | Provider key registered in the host and stored in `models.json`. Keep this as `omni` for normal operation. |
+| `providerName` | string | `omni` | Provider key registered in the host and stored in its model catalog. Keep this as `omni` for normal operation. |
 | `onlyShowUsableModels` | boolean | `true` | Shows namespaced catalog models only when their provider has a usable OmniRoute connection. |
 | `showGlobalRoutingModels` | boolean | `true` | Controls all IDs equal to `auto` or beginning with `auto/`. |
 | `includeModels` | string[] | `[]` | If non-empty, advertised catalog models must match at least one pattern. |
@@ -218,7 +218,7 @@ Default settings:
 | `lastSuccessfulSyncAt` | number | `0` | Unix timestamp in milliseconds maintained automatically after successful syncs. `0` means no successful sync has been recorded. |
 | `onUnreachable` | `"none"` \| `"host-fallback"` | `none` | When `host-fallback`, probe the configured `serverUrl` before send and hop to `fallbackModel` if the gateway is down or times out. Configure it in `/omni config`. |
 | `fallbackModel` | string | empty | Authenticated host `provider/id` for the on-unreachable hop, for example `anthropic/claude-sonnet-4`. Empty means notify only. Configure it in `/omni config`. |
-| `apiKey` | string | empty | Bearer token sent to OmniRoute. Stored in the protected extension settings file and copied to the `omni` provider entry in `models.json` (as `apiKey` with `auth: "apiKey"`) so hosts loading the provider from disk can authenticate on gateways that require keys. Keys supplied only through environment variables are never written to either file. |
+| `apiKey` | string | empty | Bearer token sent to OmniRoute. Stored in the protected extension settings file and copied to the `omni` provider entry in the host catalog (as `apiKey` with `auth: "apiKey"`). Keys supplied only through environment variables are never written to either file. |
 
 
 Note: OmniRoute's `/v1/models` response can include models from providers that have no configured credentials or active connection. The default `onlyShowUsableModels: true` hides those catalog-only models when `/api/providers` is available. If provider verification is unavailable (for example, an inference-only key receives `403`), synchronization fails open and keeps the advertised catalog visible.
@@ -340,7 +340,7 @@ Each synchronization maps OmniRoute `/v1/models` metadata onto the host model ca
 | Missing output limit | Omits the output-token field on the wire through the host compatibility hook |
 | `input_modalities` and `capabilities.vision`, `attachment`, `pdf`, or `video` | `input: ["text", "image"]` |
 | `capabilities.tool_calling` | `supportsTools` |
-| `effort_tiers` (top-level or under `capabilities`) | Reasoning effort controls; only advertised tiers are mapped, `none` becomes Pi's `off`, and tiers such as `ultra` are preserved |
+| `effort_tiers` (top-level or under `capabilities`) | Only advertised tiers are mapped. Pi maps `none` to `off` and preserves `ultra`. OMP retains `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `persistent`; unsupported `none` and `ultra` entries are omitted. |
 
 Audio, video, and PDF remain gateway capabilities because Pi and OMP only accept `text` and `image` as stored input kinds. Vision-capable models are advertised as accepting `image` input.
 
@@ -366,7 +366,7 @@ OMNIROUTE_API_KEY=secret \
 pi
 ```
 
-Environment variables take precedence at runtime. Sync copies only the API key saved in `settings.json` to `models.json`. If you use only `OMNIROUTE_API_KEY`, sync leaves the provider entry without an `apiKey` and sets `auth` to `"none"`.
+Environment variables take precedence at runtime. Sync copies only the API key saved in `settings.json` to the host model catalog. If you use only `OMNIROUTE_API_KEY`, sync leaves the provider entry without an `apiKey` and sets `auth` to `"none"`.
 
 If an older version copied your environment key to `models.json`, run `/omni sync` after updating. A successful sync replaces the current provider entry. Rotate the key if anyone else could have read the file or its backups.
 
@@ -416,9 +416,11 @@ For normal startup synchronization and complete configuration management, run `/
 | Path | Purpose |
 |---|---|
 | `~/.omp/agent/extensions/pi-omniroute-sync/settings.json` | All extension configuration, the API key, and the last successful sync timestamp. |
-| `~/.omp/agent/models.json` | Persisted provider metadata and synchronized models. |
+| `~/.omp/agent/models.yml` | Persisted provider metadata and synchronized models. An existing `models.yaml` is used when `models.yml` is absent. |
 
-`settings.json` is the extension's only state/configuration file. The API key configured through `/omni setup` or `/omni config` is used at runtime when registering the provider and is also copied to the persisted OmniRoute entry in `models.json` (as `apiKey` with `auth: "apiKey"`), so hosts that load the provider from disk — OMP's `models.yml` migration, Pi's model registry — can authenticate when the gateway requires API keys. Keys supplied only through environment variables are never written to either file, and the runtime registration still restores them in-session. When no key is configured, the persisted provider stays `auth: "none"` (keyless), matching an open gateway. Other providers already present in `models.json` are preserved when OmniRoute synchronizes.
+`settings.json` is the extension's only state/configuration file. Sync writes the saved API key to the host's model catalog as `apiKey` with `auth: "apiKey"`; an environment-only key is used at runtime but never persisted. With no saved key, the catalog entry uses `auth: "none"`. Catalog files are restricted to owner read/write access because they may contain credentials.
+
+OMP reads and updates its canonical YAML catalog directly. If neither YAML filename exists, the extension reads legacy `models.json` as the migration source and creates `models.yml`, leaving JSON untouched. Once YAML exists, it takes precedence over JSON. A successful `/omni sync` replaces the configured provider's stale model list while preserving its extra options, other providers, top-level settings, and YAML comments. Invalid existing catalogs cause sync to fail without replacing the file or registering the new models. The runtime `yaml` dependency handles comment-preserving YAML updates.
 
 Treat `settings.json` as a secret. Do not commit it or copy it into a repository.
 

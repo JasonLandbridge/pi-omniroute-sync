@@ -59,7 +59,11 @@ export function resolveAgentHome(opts: AgentHomeOptions): string {
 	return join(homedir(), ...parts);
 }
 
-export function modelsJsonPath(agentHome: string): string {
+export function modelsPath(agentHome: string, host: AgentHomeOptions["host"] = "pi"): string {
+	if (host === "omp") {
+		const yml = join(agentHome, "models.yml");
+		return !existsSync(yml) && existsSync(join(agentHome, "models.yaml")) ? join(agentHome, "models.yaml") : yml;
+	}
 	return join(agentHome, "models.json");
 }
 

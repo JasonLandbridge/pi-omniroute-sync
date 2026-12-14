@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { loadSettings, modelsJsonPath, saveSettings, type OmniConfig, type OmniSettings } from "./config.ts";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { isMap, parseDocument } from "yaml";
+import { loadSettings, modelsPath, saveSettings, type OmniConfig, type OmniSettings } from "./config.ts";
 import type { OmniPI, OmniRequestModel, OmniThinking, ProviderApi, ProviderCompat, ProviderEntry, ProviderModelConfig, ProviderThinkingLevel, ProviderThinkingLevelMap } from "./contracts.ts";
 
 const DEFAULT_PROVIDER_API: ProviderApi = "openai-responses";
@@ -16,7 +17,8 @@ export function providerCompat(host: ProviderHost = activeHost): ProviderCompat 
 export const PROVIDER_COMPAT: ProviderCompat = providerCompat("pi");
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tiers: [] } as const;
 const THINKING_LEVELS: ProviderThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-const OMP_EFFORTS = new Set<string>(["none", ...THINKING_LEVELS]);
+const ADVERTISED_EFFORTS: Partial<Record<string, true>> = { none: true, minimal: true, low: true, medium: true, high: true, xhigh: true, max: true, ultra: true, persistent: true };
+const OMP_EFFORTS: Partial<Record<string, true>> = { minimal: true, low: true, medium: true, high: true, xhigh: true, max: true, persistent: true };
 const VISUAL_MODALITIES = new Set(["image", "pdf", "video"]);
 const NON_CHAT_TYPES = new Set(["image", "embedding", "rerank", "audio", "video", "pdf"]);
 export const AUTO_MODELS = [
@@ -268,7 +270,7 @@ function mapThinking(model: OmniApiModel): OmniThinking | undefined {
 			raw
 				.filter((item): item is string => typeof item === "string")
 				.map((item) => item.trim().toLowerCase())
-				.filter((item) => OMP_EFFORTS.has(item)),
+				.filter((item) => activeHost === "omp" ? OMP_EFFORTS[item] : item !== "persistent" && ADVERTISED_EFFORTS[item]),
 		),
 	);
 	if (efforts.length === 0) return undefined;
@@ -472,7 +474,7 @@ function buildModel(model: SyncedModel, pricing?: ModelPricing): ProviderModelCo
 	if (model.supportsTools !== undefined) config.supportsTools = model.supportsTools;
 	if (model.thinking) {
 		config.thinking = model.thinking;
-		if (providerApi() === DEFAULT_PROVIDER_API) config.thinkingLevelMap = model.thinkingLevelMap ?? thinkingLevelMap(model.thinking);
+		if (activeHost === "pi" && providerApi() === DEFAULT_PROVIDER_API) config.thinkingLevelMap = model.thinkingLevelMap ?? thinkingLevelMap(model.thinking);
 	}
 	return config;
 }
@@ -521,18 +523,26 @@ function buildProviderEntry(config: OmniConfig, models: ProviderModelConfig[]): 
 	};
 }
 
-function readModelsJson(agentHome: string): ModelsJson {
+function readModelsDocument(agentHome: string) {
+	const path = modelsPath(agentHome, activeHost);
+	const source = activeHost === "omp" && !existsSync(path) ? join(agentHome, "models.json") : path;
+	let content = "";
 	try {
-		return JSON.parse(readFileSync(modelsJsonPath(agentHome), "utf8")) as ModelsJson;
-	} catch {
-		return {};
+		content = readFileSync(source, "utf8");
+	} catch (error) {
+		if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
 	}
+	const document = parseDocument(content);
+	if (document.errors.length > 0) throw document.errors[0];
+	if (document.contents !== null && !isMap(document.contents)) throw new Error(`Expected a model configuration mapping in ${source}`);
+	const providers = document.get("providers", true);
+	if (providers !== undefined && !isMap(providers)) throw new Error(`Expected a providers mapping in ${source}`);
+	return document;
 }
 
 function persistModels(agentHome: string, config: OmniConfig, models: ProviderModelConfig[], fileKey: string): void {
-	const path = modelsJsonPath(agentHome);
-	const file = readModelsJson(agentHome);
-	file.providers ??= {};
+	const path = modelsPath(agentHome, activeHost);
+	const document = readModelsDocument(agentHome);
 	const persistedModels = models.map((model) => {
 		if (!model.omitMaxOutputTokens) return model;
 		const { maxTokens: _maxTokens, ...withoutMaxTokens } = model;
@@ -551,9 +561,15 @@ function persistModels(agentHome: string, config: OmniConfig, models: ProviderMo
 	} else {
 		entry.auth = "none";
 	}
-	file.providers[config.providerName] = entry;
+	const providerPath = ["providers", config.providerName];
+	const existing = document.getIn(providerPath, true);
+	if (existing !== undefined && !isMap(existing)) throw new Error(`Expected a provider mapping for ${config.providerName}`);
+	for (const [key, value] of Object.entries(entry)) document.setIn([...providerPath, key], value);
+	if (!fileKey) document.deleteIn([...providerPath, "apiKey"]);
+	const content = activeHost === "omp" ? document.toString() : JSON.stringify(document.toJS(), null, 2);
 	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, JSON.stringify(file, null, 2));
+	writeFileSync(path, content, { mode: 0o600 });
+	chmodSync(path, 0o600);
 }
 
 export async function registerOmniProvider(
@@ -564,10 +580,10 @@ export async function registerOmniProvider(
 	signal?: AbortSignal,
 ): Promise<ProviderModelConfig[]> {
 	const models = await discoverModels(config, settings, signal);
-	pi.registerProvider(config.providerName, buildProviderEntry(config, models));
 	// Only the saved key may reach disk, even when OMNIROUTE_API_KEY overrides it at runtime.
 	const fileKey = loadSettings(agentHome).apiKey;
 	persistModels(agentHome, config, models, fileKey);
+	pi.registerProvider(config.providerName, buildProviderEntry(config, models));
 	saveSettings(agentHome, { ...settings, apiKey: fileKey, lastSuccessfulSyncAt: Date.now() });
 	return models;
 }
@@ -590,10 +606,13 @@ export function normalizePersistedModels(models: Array<Partial<ProviderModelConf
 		};
 		if (omitMaxOutputTokens) next.omitMaxOutputTokens = true;
 		if (model.supportsTools !== undefined) next.supportsTools = model.supportsTools;
-		if (model.thinking) {
-			next.thinking = model.thinking;
-			if (providerApi() === DEFAULT_PROVIDER_API) next.thinkingLevelMap = model.thinkingLevelMap ?? thinkingLevelMap(model.thinking);
-		} else if (model.thinkingLevelMap) {
+		const thinking = model.thinking && (activeHost === "omp"
+			? mapThinking({ effort_tiers: model.thinking.efforts })
+			: model.thinking);
+		if (thinking) {
+			next.thinking = thinking;
+			if (activeHost === "pi" && providerApi() === DEFAULT_PROVIDER_API) next.thinkingLevelMap = model.thinkingLevelMap ?? thinkingLevelMap(thinking);
+		} else if (activeHost === "pi" && model.thinkingLevelMap) {
 			next.thinkingLevelMap = model.thinkingLevelMap;
 		}
 		return next;
@@ -608,7 +627,8 @@ export function isSyncStale(
 }
 
 export function reloadOmniProvider(pi: OmniPI, agentHome: string, config: OmniConfig): void {
-	const persisted = readModelsJson(agentHome).providers?.[config.providerName];
+	const file: ModelsJson = readModelsDocument(agentHome).toJS() ?? {};
+	const persisted = file.providers?.[config.providerName];
 	if (!persisted?.baseUrl || !persisted.models) return;
 	const models = normalizePersistedModels(persisted.models);
 	pi.registerProvider(config.providerName, {

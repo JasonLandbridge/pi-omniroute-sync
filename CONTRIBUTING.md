@@ -81,7 +81,7 @@ Keep documentation synchronized with behavior:
 - User-visible setup, commands, settings, model behavior, package scripts, and dependencies belong in `README.md`.
 - Development workflow and test expectations belong in `CONTRIBUTING.md`.
 
-Do not document separate state files or configuration paths unless the implementation actually creates them. The extension's only state/configuration file is its protected `settings.json`; the host's `models.json` remains the provider registry.
+Do not document separate state files or configuration paths unless the implementation actually creates them. The extension's only state/configuration file is its protected `settings.json`; the provider registry is OMP's `models.yml` (or existing `models.yaml`) or Pi's `models.json`.
 
 ## Coding Rules
 
@@ -90,7 +90,8 @@ Do not document separate state files or configuration paths unless the implement
 - Put shared behavior in the narrowest existing module under `src/`.
 - Preserve the normal `/model <model-id>` experience and the single `omni` provider; do not install or enable another OmniRoute extension alongside this package.
 - Use the host's native Responses implementation and TUI input/key handling.
-- Persist the settings-file API key in the `models.json` provider entry (`apiKey` + `auth: "apiKey"`) so hosts that load the provider from disk can authenticate on key-required gateways; when no key is configured, persist `auth: "none"` (keyless). Never persist keys that come only from environment variables.
+- Persist the settings-file API key in the host's model catalog (`apiKey` + `auth: "apiKey"`) so hosts can authenticate on key-required gateways; when no key is configured, persist `auth: "none"` (keyless). Never persist keys that come only from environment variables.
+- Preserve unrelated providers, provider options, top-level settings, and YAML comments. Test OMP's YAML precedence, JSON migration, supported effort levels, invalid-file handling, and Pi's unchanged JSON format.
 - Keep synchronization transactional: failed discovery must preserve the previous registered and persisted model catalog.
 - Propagate cancellation through network operations and retain bounded timeouts.
 - Prefer targeted changes and tests over new abstractions or dependencies.

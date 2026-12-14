@@ -4,7 +4,7 @@ import {
 	loadHopSettings,
 	loadProbeConfig,
 	loadSettings,
-	modelsJsonPath,
+	modelsPath,
 	resolveAgentHome,
 	sanitizeConfig,
 	saveConfig,
@@ -112,7 +112,7 @@ async function showConfigDialog(
 		ctx.ui.notify(
 			[
 				`Settings: ${settingsPath(agentHome)}`,
-				`Models: ${modelsJsonPath(agentHome)}`,
+				`Models: ${modelsPath(agentHome, options.host)}`,
 				`Server: ${config.serverUrl}`,
 				`Provider: ${config.providerName}`,
 				`Only usable models: ${settings.onlyShowUsableModels ? "yes" : "no"}`,

@@ -1,9 +1,10 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { parse } from "yaml";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { checkHealth, globMatches, isGlobalRoutingModel, isSyncStale, modelCost, normalizePersistedModels, probeHealth, probeManagementScope, providerCompat, PROVIDER_COMPAT, registerOmniProvider, reloadOmniProvider, setHost, setInferenceApi, shouldIncludeModel, transformProviderPayload, usableProviderAliases } from "../src/provider.ts";
-import { loadConfig, loadSettings, modelsJsonPath, saveConfig, settingsPath } from "../src/config.ts";
+import { loadConfig, loadSettings, modelsPath, saveConfig, settingsPath } from "../src/config.ts";
 
 const fetchStub = vi.spyOn(globalThis, "fetch");
 
@@ -36,7 +37,7 @@ it("persists host-appropriate compat for omp and pi", async () => {
 
 	setHost("omp");
 	await registerOmniProvider({ registerProvider: vi.fn() } as never, agentHome, config, settings);
-	let persisted = JSON.parse(readFileSync(join(agentHome, "models.json"), "utf8"));
+	let persisted = parse(readFileSync(join(agentHome, "models.yml"), "utf8"));
 	expect(persisted.providers.omni.compat.sessionAffinityFormat).toBeUndefined();
 	expect(persisted.providers.omni.models[0].compat.sessionAffinityFormat).toBeUndefined();
 
@@ -45,6 +46,108 @@ it("persists host-appropriate compat for omp and pi", async () => {
 	persisted = JSON.parse(readFileSync(join(agentHome, "models.json"), "utf8"));
 	expect(persisted.providers.omni.compat.sessionAffinityFormat).toBe("openrouter");
 	expect(persisted.providers.omni.models[0].compat.sessionAffinityFormat).toBe("openrouter");
+});
+
+it.each(["models.yml", "models.yaml"])("updates OMP's %s without losing unrelated configuration or comments", async (filename) => {
+	setHost("omp");
+	const agentHome = mkdtempSync(join(tmpdir(), "omp-omni-provider-"));
+	const path = join(agentHome, filename);
+	writeFileSync(path, "# My catalog\nproviderIcons:\n  other: cpu\nproviders:\n  other: # Keep this provider\n    baseUrl: https://other.example/v1\n    models: []\n  omni:\n    headers:\n      x-custom: keep\n    apiKey: old-key\n    models:\n      - id: stale-model\n");
+	const legacy = '{"providers":{"legacy":{"models":[]}}}';
+	writeFileSync(join(agentHome, "models.json"), legacy);
+	fetchStub.mockImplementation(async (input) => new Response(JSON.stringify(String(input).endsWith("/v1/models")
+		? { data: [{ id: "current-model", effort_tiers: ["none", "low", "max", "ultra", "persistent"] }] } : {}), { status: 200 }));
+	const config = { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" };
+	const registerProvider = vi.fn();
+	await registerOmniProvider({ registerProvider } as never, agentHome, config, { ...loadSettings(agentHome), onlyShowUsableModels: false, showGlobalRoutingModels: false });
+
+	const text = readFileSync(path, "utf8");
+	const catalog = parse(text);
+	expect(text).toContain("# My catalog");
+	expect(text).toContain("# Keep this provider");
+	expect(catalog.providerIcons).toEqual({ other: "cpu" });
+	expect(catalog.providers.other).toEqual({ baseUrl: "https://other.example/v1", models: [] });
+	expect(catalog.providers.omni.headers).toEqual({ "x-custom": "keep" });
+	expect(catalog.providers.omni.auth).toBe("none");
+	expect(catalog.providers.omni.apiKey).toBeUndefined();
+	expect(catalog.providers.omni.models.map((model: { id: string }) => model.id)).toEqual(["current-model"]);
+	expect(catalog.providers.omni.models[0].thinking).toEqual({ mode: "effort", efforts: ["low", "max", "persistent"] });
+	expect(catalog.providers.omni.models[0].thinkingLevelMap).toBeUndefined();
+	expect(statSync(path).mode & 0o777).toBe(0o600);
+	expect(readFileSync(join(agentHome, "models.json"), "utf8")).toBe(legacy);
+	expect(modelsPath(agentHome, "omp")).toBe(path);
+	if (filename === "models.yaml") expect(existsSync(join(agentHome, "models.yml"))).toBe(false);
+	expect(registerProvider.mock.calls[0][1].models[0].thinking).toEqual(catalog.providers.omni.models[0].thinking);
+	registerProvider.mockClear();
+	reloadOmniProvider({ registerProvider } as never, agentHome, config);
+	expect(registerProvider.mock.calls[0][1].models.map((model: { id: string }) => model.id)).toEqual(["current-model"]);
+});
+
+it("migrates OMP's legacy JSON catalog while preserving other providers", async () => {
+	setHost("omp");
+	const agentHome = mkdtempSync(join(tmpdir(), "omp-omni-provider-"));
+	const legacy = JSON.stringify({ providers: { other: { baseUrl: "https://other.example", models: [] }, omni: { models: [{ id: "stale" }] } } });
+	writeFileSync(join(agentHome, "models.json"), legacy);
+	fetchStub.mockImplementation(async (input) => new Response(JSON.stringify(String(input).endsWith("/v1/models") ? { data: ["current"] } : {}), { status: 200 }));
+	const config = { serverUrl: "http://localhost:20128", apiKey: "saved-key", providerName: "omni" };
+	saveConfig(agentHome, config);
+	await registerOmniProvider({ registerProvider: vi.fn() } as never, agentHome, config, { ...loadSettings(agentHome), onlyShowUsableModels: false, showGlobalRoutingModels: false });
+	const catalog = parse(readFileSync(join(agentHome, "models.yml"), "utf8"));
+	expect(catalog.providers.other).toEqual({ baseUrl: "https://other.example", models: [] });
+	expect(catalog.providers.omni.models.map((model: { id: string }) => model.id)).toEqual(["current"]);
+	expect(catalog.providers.omni.apiKey).toBe("saved-key");
+	expect(readFileSync(join(agentHome, "models.json"), "utf8")).toBe(legacy);
+});
+
+it("prefers models.yml over models.yaml and legacy JSON on reload", () => {
+	setHost("omp");
+	const agentHome = mkdtempSync(join(tmpdir(), "omp-omni-provider-"));
+	for (const filename of ["models.yml", "models.yaml", "models.json"]) {
+		writeFileSync(join(agentHome, filename), JSON.stringify({ providers: { omni: { baseUrl: "http://localhost:20128/v1", models: [{ id: filename, thinking: { mode: "effort", efforts: ["none", "high", "ultra"] }, thinkingLevelMap: { ultra: "ultra" } }] } } }));
+	}
+	const registerProvider = vi.fn();
+	reloadOmniProvider({ registerProvider } as never, agentHome, { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" });
+	expect(registerProvider.mock.calls[0][1].models[0]).toMatchObject({ id: "models.yml", thinking: { mode: "effort", efforts: ["high"] } });
+	expect(registerProvider.mock.calls[0][1].models[0].thinkingLevelMap).toBeUndefined();
+});
+
+it.each(["providers: [", "[]", "providers: []", "providers:\n  omni: []"])("leaves invalid OMP configuration untouched: %s", async (content) => {
+	setHost("omp");
+	const agentHome = mkdtempSync(join(tmpdir(), "omp-omni-provider-"));
+	const path = join(agentHome, "models.yml");
+	writeFileSync(path, content);
+	fetchStub.mockImplementation(async (input) => new Response(JSON.stringify(String(input).endsWith("/v1/models") ? { data: ["current"] } : {}), { status: 200 }));
+	const registerProvider = vi.fn();
+	await expect(registerOmniProvider({ registerProvider } as never, agentHome, { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" }, loadSettings(agentHome))).rejects.toThrow();
+	expect(readFileSync(path, "utf8")).toBe(content);
+	expect(registerProvider).not.toHaveBeenCalled();
+	expect(loadSettings(agentHome).lastSuccessfulSyncAt).toBe(0);
+});
+
+it("normalizes unsupported OMP-only effort lists without advertising a thinking control", () => {
+	setHost("omp");
+	const [model] = normalizePersistedModels([{ id: "legacy", thinking: { mode: "effort", efforts: ["none", "ultra"] }, thinkingLevelMap: { off: "none", ultra: "ultra" } }]);
+	expect(model.thinking).toBeUndefined();
+	expect(model.thinkingLevelMap).toBeUndefined();
+});
+
+it("preserves unrelated Pi JSON providers and options on sync and reload", async () => {
+	const agentHome = mkdtempSync(join(tmpdir(), "pi-omni-provider-"));
+	const path = modelsPath(agentHome);
+	writeFileSync(path, JSON.stringify({ customSetting: true, providers: { other: { models: [{ id: "other" }] }, omni: { headers: { "x-custom": "keep" }, models: [{ id: "old" }] } } }));
+	fetchStub.mockImplementation(async (input) => new Response(JSON.stringify(String(input).endsWith("/v1/models") ? { data: [{ id: "new", effort_tiers: ["none", "high", "ultra"] }] } : {}), { status: 200 }));
+	const config = { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" };
+	const registerProvider = vi.fn();
+	await registerOmniProvider({ registerProvider } as never, agentHome, config, { ...loadSettings(agentHome), onlyShowUsableModels: false, showGlobalRoutingModels: false });
+	const catalog = JSON.parse(readFileSync(path, "utf8"));
+	expect(catalog.customSetting).toBe(true);
+	expect(catalog.providers.other).toEqual({ models: [{ id: "other" }] });
+	expect(catalog.providers.omni.headers).toEqual({ "x-custom": "keep" });
+	expect(catalog.providers.omni.models[0].thinkingLevelMap).toEqual({ off: "none", high: "high", ultra: "ultra" });
+	expect(existsSync(join(agentHome, "models.yml"))).toBe(false);
+	registerProvider.mockClear();
+	reloadOmniProvider({ registerProvider } as never, agentHome, config);
+	expect(registerProvider.mock.calls[0][1].models[0]).toMatchObject({ id: "new", thinkingLevelMap: { off: "none", high: "high", ultra: "ultra" } });
 });
 
 it("checks OmniRoute's lightweight health endpoint", async () => {
@@ -201,7 +304,10 @@ it("keeps the persisted provider keyless when no API key is configured", async (
 	expect(registerProvider).toHaveBeenCalledWith("omni", expect.objectContaining({ apiKey: "omniroute-public" }));
 });
 
-it.each(["", "saved-key"])("keeps the environment override out of both files with saved key %j", async (apiKey) => {
+it.each([
+	["pi", ""], ["pi", "saved-key"], ["omp", ""], ["omp", "saved-key"],
+] as const)("keeps environment-only keys out of the %s catalog with saved key %j", async (host, apiKey) => {
+	setHost(host);
 	vi.stubEnv("OMNIROUTE_API_KEY", "environment-secret");
 	vi.stubEnv("OMNIROUTE_PROVIDER_NAME", "omni");
 	vi.stubEnv("OMNIROUTE_URL", "http://localhost:20128");
@@ -215,7 +321,7 @@ it.each(["", "saved-key"])("keeps the environment override out of both files wit
 
 	const agentHome = mkdtempSync(join(tmpdir(), "pi-omni-provider-"));
 	saveConfig(agentHome, { serverUrl: "http://localhost:20128", apiKey, providerName: "omni" });
-	writeFileSync(modelsJsonPath(agentHome), JSON.stringify({ providers: { omni: { apiKey: "old-key", auth: "apiKey" } } }));
+	writeFileSync(modelsPath(agentHome, host), JSON.stringify({ providers: { omni: { apiKey: "old-key", auth: "apiKey" } } }));
 	const registerProvider = vi.fn();
 	await registerOmniProvider(
 		{ registerProvider } as never,
@@ -224,12 +330,12 @@ it.each(["", "saved-key"])("keeps the environment override out of both files wit
 		{ ...loadSettings(agentHome), onlyShowUsableModels: false, showGlobalRoutingModels: false },
 	);
 
-	const models = readFileSync(modelsJsonPath(agentHome), "utf8");
+	const models = readFileSync(modelsPath(agentHome, host), "utf8");
 	const settings = readFileSync(settingsPath(agentHome), "utf8");
 	expect(models).not.toContain("environment-secret");
 	expect(settings).not.toContain("environment-secret");
 	expect(JSON.parse(settings).apiKey).toBe(apiKey);
-	const provider = JSON.parse(models).providers.omni;
+	const provider = parse(models).providers.omni;
 	expect(provider.auth).toBe(apiKey ? "apiKey" : "none");
 	expect(provider.apiKey).toBe(apiKey || undefined);
 	expect(fetchStub).toHaveBeenCalledWith("http://localhost:20128/v1/models", expect.objectContaining({
@@ -238,16 +344,20 @@ it.each(["", "saved-key"])("keeps the environment override out of both files wit
 	expect(registerProvider).toHaveBeenCalledWith("omni", expect.objectContaining({ apiKey: "environment-secret" }));
 });
 
-it("does not write a catalog when discovery rejects the environment key", async () => {
+it.each(["pi", "omp"] as const)("does not replace the %s catalog when discovery rejects the environment key", async (host) => {
+	setHost(host);
 	vi.stubEnv("OMNIROUTE_API_KEY", "invalid-key");
 	fetchStub.mockImplementation(async () => new Response(null, { status: 401 }));
 	const agentHome = mkdtempSync(join(tmpdir(), "pi-omni-provider-"));
 	saveConfig(agentHome, { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" });
 	const registerProvider = vi.fn();
+	const original = '{"providers":{"other":{"models":[]}}}';
+	const path = modelsPath(agentHome, host);
+	writeFileSync(path, original);
 	await expect(registerOmniProvider({ registerProvider } as never, agentHome, loadConfig(agentHome), loadSettings(agentHome)))
 		.rejects.toMatchObject({ status: 401 });
 	expect(registerProvider).not.toHaveBeenCalled();
-	expect(existsSync(modelsJsonPath(agentHome))).toBe(false);
+	expect(readFileSync(path, "utf8")).toBe(original);
 	expect(loadSettings(agentHome).apiKey).toBe("");
 });
 
