@@ -19,7 +19,7 @@ const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tiers: [] 
 const THINKING_LEVELS: ProviderThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 const ADVERTISED_EFFORTS: Partial<Record<string, true>> = { none: true, minimal: true, low: true, medium: true, high: true, xhigh: true, max: true, ultra: true, persistent: true };
 const OMP_EFFORTS: Partial<Record<string, true>> = { minimal: true, low: true, medium: true, high: true, xhigh: true, max: true, persistent: true };
-const VISUAL_MODALITIES = new Set(["image", "pdf", "video"]);
+const CHAT_INPUT_MODALITIES = ["text", "image"];
 const NON_CHAT_TYPES = new Set(["image", "embedding", "rerank", "audio", "video", "pdf"]);
 export const AUTO_MODELS = [
 	"auto",
@@ -71,9 +71,6 @@ interface OmniApiModel {
 		thinking?: boolean;
 		supportsThinking?: boolean;
 		vision?: boolean;
-		attachment?: boolean;
-		pdf?: boolean;
-		video?: boolean;
 		tool_calling?: boolean;
 		effort_tiers?: unknown;
 	};
@@ -233,29 +230,23 @@ export async function probeManagementScope(config: OmniConfig, signal?: AbortSig
 	}
 }
 
-function rawModalities(value: unknown): string[] {
-	if (!Array.isArray(value)) return [];
-	return value.map((item) => String(item).trim().toLowerCase()).filter(Boolean);
+function rawModalities(primary: unknown, fallback: unknown): string[] | undefined {
+	const list = Array.isArray(primary) && primary.length > 0 ? primary : Array.isArray(fallback) ? fallback : primary;
+	if (!Array.isArray(list)) return undefined;
+	return list.filter((modality): modality is string => typeof modality === "string").map((modality) => modality.trim().toLowerCase()).filter(Boolean);
 }
 
-function normalizeInputModalities(model: OmniApiModel): string[] {
-	const raw = rawModalities(model.input_modalities ?? model.input);
-	const capabilities = model.capabilities;
-	const visual =
-		raw.some((item) => VISUAL_MODALITIES.has(item)) ||
-		capabilities?.vision === true ||
-		capabilities?.attachment === true ||
-		capabilities?.pdf === true ||
-		capabilities?.video === true;
-	return visual ? ["text", "image"] : ["text"];
+function normalizeInputModalities(model: OmniApiModel): string[] | undefined {
+	const input = rawModalities(model.input_modalities, model.input);
+	if (input !== undefined) return CHAT_INPUT_MODALITIES.filter((modality) => input.includes(modality));
+	return model.capabilities?.vision === true ? ["text", "image"] : undefined;
 }
 
 function isPiChatModel(model: OmniApiModel): boolean {
 	const type = String(model.type || "chat").toLowerCase();
 	if (NON_CHAT_TYPES.has(type)) return false;
-	const output = rawModalities(model.output_modalities ?? model.output);
-	if (output.length === 0) return true;
-	return output.includes("text");
+	const output = rawModalities(model.output_modalities, model.output);
+	return output === undefined || output.includes("text");
 }
 
 function mapThinking(model: OmniApiModel): OmniThinking | undefined {
@@ -300,11 +291,13 @@ function upsertSyncedModel(models: SyncedModel[], next: SyncedModel): void {
 		return;
 	}
 	const existing = models[index];
-	const input = Array.from(new Set([...(existing.input ?? []), ...(next.input ?? [])]));
+	const input = existing.input || next.input
+		? Array.from(new Set([...(existing.input ?? []), ...(next.input ?? [])]))
+		: undefined;
 	models[index] = {
 		...existing,
 		...next,
-		input: input.length > 0 ? input : existing.input,
+		input,
 		contextWindow: next.contextWindow ?? existing.contextWindow,
 		maxTokens: next.maxTokens ?? existing.maxTokens,
 		omitMaxOutputTokens: next.omitMaxOutputTokens ?? existing.omitMaxOutputTokens,
@@ -412,14 +405,19 @@ export function modelCost(pricing?: ModelPricing): ProviderModelConfig["cost"] {
 	};
 }
 
-async function fetchSyncedModels(config: OmniConfig, signal?: AbortSignal): Promise<SyncedModel[]> {
+async function fetchSyncedModels(config: OmniConfig, signal?: AbortSignal): Promise<{ models: SyncedModel[]; nonChatIds: Set<string> }> {
 	const data = await requestJson<{ data?: Array<OmniApiModel | string> }>(config, "/v1/models", {}, 10_000, signal);
 	const rawModels = Array.isArray(data.data) ? data.data : [];
 	const results: SyncedModel[] = [];
+	const nonChatIds = new Set<string>();
 
 	for (const rawModel of rawModels) {
 		const model: OmniApiModel = typeof rawModel === "string" ? { id: rawModel } : rawModel;
-		if (!model.id || !isPiChatModel(model)) continue;
+		if (!model.id) continue;
+		if (!isPiChatModel(model)) {
+			nonChatIds.add(model.id);
+			continue;
+		}
 
 		const contextWindow = positiveNumber(model.context_length) ?? positiveNumber(model.max_input_tokens);
 		const maxTokens = positiveNumber(model.max_output_tokens) ?? positiveNumber(model.max_tokens);
@@ -448,12 +446,14 @@ async function fetchSyncedModels(config: OmniConfig, signal?: AbortSignal): Prom
 		upsertSyncedModel(results, synced);
 	}
 
-	return results
+	const models = results
+		.filter((model) => !nonChatIds.has(model.id))
 		.sort((a, b) => {
 			const ownerComparison = (a.owned_by || "zz").localeCompare(b.owned_by || "zz");
 			return ownerComparison || a.id.localeCompare(b.id);
 		})
 		.map(({ owned_by: _ownedBy, ...model }) => model);
+	return { models, nonChatIds };
 }
 
 function buildModel(model: SyncedModel, pricing?: ModelPricing): ProviderModelConfig {
@@ -490,14 +490,15 @@ function buildAutoModel(id: string): ProviderModelConfig {
 }
 
 export async function discoverModels(config: OmniConfig, settings: OmniSettings, signal?: AbortSignal): Promise<ProviderModelConfig[]> {
-	const [synced, usableProviders, pricing] = await Promise.all([
+	const [{ models: synced, nonChatIds }, usableProviders, pricing] = await Promise.all([
 		fetchSyncedModels(config, signal),
 		settings.onlyShowUsableModels ? fetchUsableProviders(config, signal) : undefined,
 		fetchPricing(config, signal),
 	]);
-	const syncedIds = new Set(synced.map((model) => model.id));
+	// A fallback route must not override an explicit non-chat catalog entry.
+	const catalogIds = new Set([...nonChatIds, ...synced.map((model) => model.id)]);
 	return [
-		...(settings.showGlobalRoutingModels ? AUTO_MODELS.filter((id) => !syncedIds.has(id)).map(buildAutoModel) : []),
+		...(settings.showGlobalRoutingModels ? AUTO_MODELS.filter((id) => !catalogIds.has(id)).map(buildAutoModel) : []),
 		...synced
 			.filter((model) =>
 				shouldIncludeModel(

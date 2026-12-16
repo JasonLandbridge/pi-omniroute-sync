@@ -57,7 +57,7 @@ The test suite covers:
 
 - Pi and OMP adapter loading and host-specific configuration.
 - Settings defaults, normalization, secure persistence, and environment-independent paths.
-- Responses/Completions provider metadata, catalog capability mapping, legacy model normalization, and request compatibility filtering.
+- Responses/Completions provider metadata, explicit versus missing catalog modalities, legacy model normalization, and request compatibility filtering.
 - Strict usable-provider filtering and provider aliases, including management-endpoint fail-open behavior.
 - Global route detection and visibility.
 - Include/exclude glob matching and precedence.
