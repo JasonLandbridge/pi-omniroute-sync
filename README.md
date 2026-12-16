@@ -338,11 +338,12 @@ Each synchronization maps OmniRoute `/v1/models` metadata onto the host model ca
 | `context_length` or `max_input_tokens` | `contextWindow` |
 | `max_output_tokens` or `max_tokens` | `maxTokens` |
 | Missing output limit | Omits the output-token field on the wire through the host compatibility hook |
-| `input_modalities` and `capabilities.vision`, `attachment`, `pdf`, or `video` | `input: ["text", "image"]` |
+| `input_modalities` (or `input`) | The advertised `text` and `image` inputs |
+| `output_modalities` (or `output`) | Only models that advertise `text` output or omit output metadata are eligible for the chat catalog |
 | `capabilities.tool_calling` | `supportsTools` |
 | `effort_tiers` (top-level or under `capabilities`) | Only advertised tiers are mapped. Pi maps `none` to `off` and preserves `ultra`. OMP retains `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `persistent`; unsupported `none` and `ultra` entries are omitted. |
 
-Audio, video, and PDF remain gateway capabilities because Pi and OMP only accept `text` and `image` as stored input kinds. Vision-capable models are advertised as accepting `image` input.
+The shared chat catalog maps `text` and `image`. PDF, video, generic attachments, and audio inputs do not imply image support. An explicit input list with no supported entries maps to `[]`; when the list is missing, the extension defaults to `text` and adds `image` only if `capabilities.vision` is `true`. An output list without `text`, including an explicitly empty list, does not qualify a model for chat.
 
 Pi uses the Responses API by default. The OMP adapter uses OpenAI Chat Completions and preserves the same normal `/model <model-id>` workflow.
 

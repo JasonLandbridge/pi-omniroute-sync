@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { checkHealth, globMatches, isGlobalRoutingModel, isSyncStale, modelCost, normalizePersistedModels, probeHealth, probeManagementScope, providerCompat, PROVIDER_COMPAT, registerOmniProvider, reloadOmniProvider, setHost, setInferenceApi, shouldIncludeModel, transformProviderPayload, usableProviderAliases } from "../src/provider.ts";
-import { loadConfig, loadSettings, modelsPath, saveConfig, settingsPath } from "../src/config.ts";
+import { loadConfig, loadSettings, modelsPath, sanitizeSettings, saveConfig, settingsPath } from "../src/config.ts";
 
 const fetchStub = vi.spyOn(globalThis, "fetch");
 
@@ -196,6 +196,11 @@ it("normalizes legacy persisted models for Responses and cost tiers", () => {
 	expect(model.omitMaxOutputTokens).toBe(true);
 	expect(model.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tiers: [] });
 	expect(normalizePersistedModels([{}, { id: "" }])).toEqual([]);
+});
+
+it("keeps explicitly empty inputs distinct from legacy defaults on reload", () => {
+	const models = normalizePersistedModels([{ id: "unsupported-input", input: [] }, { id: "legacy" }]);
+	expect(models.map(({ input }) => input)).toEqual([[], ["text"]]);
 });
 
 it("migrates persisted models to the active host API and omits unknown output caps", () => {
@@ -549,32 +554,66 @@ it("maps vision capabilities, limits, and pricing from the catalog", async () =>
 	expect(models.some((model) => model.id === "google/audio-only")).toBe(false);
 });
 
-it("normalizes every visual capability into text and image inputs", async () => {
-	fetchStub.mockImplementation(async (input) => {
-		const url = String(input);
-		if (url.endsWith("/v1/models")) {
-			return new Response(JSON.stringify({
-				data: [
-					{ id: "image-only", input_modalities: ["image"] },
-					{ id: "attachment-capability", capabilities: { attachment: true } },
-					{ id: "pdf-capability", capabilities: { pdf: true } },
-					{ id: "video-capability", capabilities: { video: true } },
-					{ id: "pdf-type", type: "pdf" },
-				],
-			}), { status: 200 });
-		}
-		return new Response("{}", { status: 200 });
-	});
+it.each(["pi", "omp"] as const)("maps only supported input modalities for %s", async (host) => {
+	setHost(host);
+	fetchStub.mockImplementation(async (input) => new Response(JSON.stringify(String(input).endsWith("/v1/models") ? {
+		data: [
+			{ id: "vision-chat", input_modalities: ["text", "image", "pdf"] },
+			{ id: "image-only", input: ["image"] },
+			"image-only",
+			"pdf-only",
+			{ id: "pdf-only", input_modalities: ["pdf"], capabilities: { pdf: true } },
+			{ id: "video-only", input_modalities: ["video"], capabilities: { video: true, vision: true } },
+			{ id: "attachment-only", input_modalities: ["attachment"], capabilities: { attachment: true } },
+			{ id: "document-chat", input_modalities: ["text", "pdf", "video", "attachment"] },
+			{ id: "attachment-capability", capabilities: { attachment: true } },
+			{ id: "pdf-capability", capabilities: { pdf: true } },
+			{ id: "video-capability", capabilities: { video: true } },
+			{ id: "no-input", input_modalities: [] },
+			"legacy",
+		],
+	} : {})));
 	const { discoverModels } = await import("../src/provider.ts");
-	const models = await discoverModels(
-		{ serverUrl: "http://localhost:20128", apiKey: "secret", providerName: "omni" },
-		{ onlyShowUsableModels: false, showGlobalRoutingModels: false, includeModels: [], excludeModels: [], syncOnStartup: true, modelCacheTtlMinutes: 60, autoSyncIntervalSeconds: 300, showGatewayTokensPerSecond: true, lastSuccessfulSyncAt: 0, onUnreachable: "none", fallbackModel: "", serverUrl: "http://localhost:20128", providerName: "omni", apiKey: "secret" },
-	);
+	const config = { serverUrl: "https://gateway.example", apiKey: "", providerName: "omni" };
+	const settings = sanitizeSettings({ ...config, onlyShowUsableModels: false, showGlobalRoutingModels: false });
+	const models = await discoverModels(config, settings);
 
-	for (const id of ["image-only", "attachment-capability", "pdf-capability", "video-capability"]) {
-		expect(models.find((model) => model.id === id)?.input).toEqual(["text", "image"]);
-	}
-	expect(models.some((model) => model.id === "pdf-type")).toBe(false);
+	expect(Object.fromEntries(models.map(({ id, input }) => [id, input]))).toEqual({
+		"vision-chat": ["text", "image"],
+		"image-only": ["image"],
+		"pdf-only": [],
+		"video-only": [],
+		"attachment-only": [],
+		"document-chat": ["text"],
+		"attachment-capability": ["text"],
+		"pdf-capability": ["text"],
+		"video-capability": ["text"],
+		"no-input": [],
+		legacy: ["text"],
+	});
+});
+
+it("does not substitute chat entries for explicitly non-text output", async () => {
+	fetchStub.mockImplementation(async (input) => new Response(JSON.stringify(String(input).endsWith("/v1/models") ? {
+		data: [
+			{ id: "audio-only", output_modalities: ["audio"] },
+			"audio-only",
+			{ id: "image-only", output_modalities: [], output: ["image"] },
+			{ id: "pdf-type", type: "pdf" },
+			{ id: "no-output", output_modalities: [] },
+			{ id: "multimodal-chat", output_modalities: ["text", "audio"] },
+			{ id: "auto/fast", output_modalities: ["image"] },
+			"legacy",
+		],
+	} : {})));
+	const { discoverModels } = await import("../src/provider.ts");
+	const config = { serverUrl: "https://gateway.example", apiKey: "", providerName: "omni" };
+	const settings = sanitizeSettings({ ...config, onlyShowUsableModels: false, showGlobalRoutingModels: true });
+	const models = await discoverModels(config, settings);
+
+	expect(models.filter(({ id }) => !id.startsWith("auto")).map(({ id }) => id)).toEqual(["legacy", "multimodal-chat"]);
+	expect(models.some(({ id }) => id === "auto/fast")).toBe(false);
+	expect(models.some(({ id }) => id === "auto/coding")).toBe(true);
 });
 
 it("keeps advertised models when usable-provider verification fails", async () => {
