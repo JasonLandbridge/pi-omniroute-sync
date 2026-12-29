@@ -61,6 +61,8 @@ interface OmniApiModel {
 	name?: string;
 	owned_by?: string;
 	context_length?: number;
+	context_window?: number;
+	max_context_window?: number;
 	max_input_tokens?: number;
 	max_output_tokens?: number;
 	max_tokens?: number;
@@ -293,6 +295,18 @@ function positiveNumber(value: unknown): number | undefined {
 	return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+function resolveContextWindow(model: OmniApiModel): number | undefined {
+	const advertised = positiveNumber(model.context_length);
+	const inputLimit = positiveNumber(model.max_input_tokens);
+	if (model.owned_by !== "codex" && !model.id?.startsWith("codex/") && !model.id?.startsWith("cx/")) {
+		return advertised ?? inputLimit;
+	}
+
+	const budget = inputLimit ?? positiveNumber(model.context_window) ?? advertised;
+	if (budget === undefined) return undefined;
+	return Math.min(budget, advertised ?? budget, positiveNumber(model.max_context_window) ?? budget);
+}
+
 function upsertSyncedModel(models: SyncedModel[], next: SyncedModel): void {
 	const index = models.findIndex((model) => model.id === next.id);
 	if (index < 0) {
@@ -421,7 +435,7 @@ async function fetchSyncedModels(config: OmniConfig, signal?: AbortSignal): Prom
 		const model: OmniApiModel = typeof rawModel === "string" ? { id: rawModel } : rawModel;
 		if (!model.id || !isPiChatModel(model)) continue;
 
-		const contextWindow = positiveNumber(model.context_length) ?? positiveNumber(model.max_input_tokens);
+		const contextWindow = resolveContextWindow(model);
 		const maxTokens = positiveNumber(model.max_output_tokens) ?? positiveNumber(model.max_tokens);
 		const toolCalling = model.capabilities?.tool_calling;
 		const thinking = mapThinking(model);

@@ -3,7 +3,7 @@ import { parse } from "yaml";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { checkHealth, globMatches, isGlobalRoutingModel, isSyncStale, modelCost, normalizePersistedModels, probeHealth, probeManagementScope, providerCompat, PROVIDER_COMPAT, registerOmniProvider, reloadOmniProvider, setHost, setInferenceApi, shouldIncludeModel, transformProviderPayload, usableProviderAliases } from "../src/provider.ts";
+import { checkHealth, discoverModels, globMatches, isGlobalRoutingModel, isSyncStale, modelCost, normalizePersistedModels, probeHealth, probeManagementScope, providerCompat, PROVIDER_COMPAT, registerOmniProvider, reloadOmniProvider, setHost, setInferenceApi, shouldIncludeModel, transformProviderPayload, usableProviderAliases } from "../src/provider.ts";
 import { loadConfig, loadSettings, modelsPath, saveConfig, settingsPath } from "../src/config.ts";
 
 const fetchStub = vi.spyOn(globalThis, "fetch");
@@ -510,6 +510,44 @@ it("includes models matching custom provider prefix or owned_by when onlyShowUsa
 	expect(shouldIncludeModel({ id: "unregistered/model", enabled: true }, settings, usable)).toBe(false);
 });
 
+
+it("syncs and reloads Astra's Codex input budget instead of its advertised maximum", async () => {
+	setHost("omp");
+	const agentHome = mkdtempSync(join(tmpdir(), "omp-omni-provider-"));
+	const config = { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" };
+	const astra = {
+		id: "codex/gpt-6.3-astra", owned_by: "codex", context_length: 872000,
+		context_window: 272000, max_context_window: 872000, max_input_tokens: 272000, max_output_tokens: 128000,
+	};
+	fetchStub.mockImplementation(async (input) => Response.json(String(input).endsWith("/v1/models") ? { data: [astra] } : {}));
+	const registerProvider = vi.fn();
+	const settings = { ...loadSettings(agentHome), onlyShowUsableModels: false, showGlobalRoutingModels: false };
+	await registerOmniProvider({ registerProvider } as never, agentHome, config, settings);
+	const expected = { id: astra.id, contextWindow: 272000, maxTokens: 128000 };
+	expect(registerProvider.mock.calls[0][1].models[0]).toMatchObject(expected);
+	registerProvider.mockClear();
+	reloadOmniProvider({ registerProvider } as never, agentHome, config);
+	expect(registerProvider.mock.calls[0][1].models[0]).toMatchObject(expected);
+});
+
+it("honors Codex input overrides, window bounds and fallbacks without clamping other providers", async () => {
+	const data = [
+		{ id: "cx/raised", context_length: 872000, context_window: 272000, max_input_tokens: 400000 },
+		{ id: "custom/native", owned_by: "codex", context_length: 872000, context_window: "272000", max_input_tokens: 0 },
+		{ id: "codex/bounded", context_length: 200000, max_input_tokens: 300000 },
+		{ id: "codex/maximum", max_context_window: 500000, max_input_tokens: 600000 },
+		{ id: "codex/legacy", context_length: 320000, context_window: -1 },
+		{ id: "openai/gpt-6.3-astra", context_length: 1050000, max_input_tokens: 872000 },
+	];
+	fetchStub.mockImplementation(async (input) => Response.json(String(input).endsWith("/v1/models") ? { data } : {}));
+	const settings = loadSettings(mkdtempSync(join(tmpdir(), "pi-omni-provider-")));
+	const config = { serverUrl: "http://localhost:20128", apiKey: "", providerName: "omni" };
+	const models = await discoverModels(config, { ...settings, onlyShowUsableModels: false, showGlobalRoutingModels: false });
+	expect(Object.fromEntries(models.map((model) => [model.id, model.contextWindow]))).toEqual({
+		"cx/raised": 400000, "custom/native": 272000, "codex/bounded": 200000,
+		"codex/maximum": 500000, "codex/legacy": 320000, "openai/gpt-6.3-astra": 1050000,
+	});
+});
 
 it("maps vision capabilities, limits, and pricing from the catalog", async () => {
 	fetchStub.mockImplementation(async (input) => {

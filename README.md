@@ -335,7 +335,8 @@ Each synchronization maps OmniRoute `/v1/models` metadata onto the host model ca
 
 | OmniRoute metadata | Pi/OMP model metadata |
 |---|---|
-| `context_length` or `max_input_tokens` | `contextWindow` |
+| Codex: `max_input_tokens`, then `context_window`, then `context_length` | `contextWindow`, capped by `context_length` and `max_context_window` when present |
+| Other providers: `context_length` or `max_input_tokens` | `contextWindow` |
 | `max_output_tokens` or `max_tokens` | `maxTokens` |
 | Missing output limit | Omits the output-token field on the wire through the host compatibility hook |
 | `input_modalities` and `capabilities.vision`, `attachment`, `pdf`, or `video` | `input: ["text", "image"]` |
